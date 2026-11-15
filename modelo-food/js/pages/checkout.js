@@ -15,6 +15,7 @@ import { ir } from '../router.js';
 import { whatsappAtivo } from '../whatsapp.js';
 import { linkPedidoWhatsapp } from './tracking.js';
 import { telefoneValido, limiteDeEnvios, pareceRobo } from '../antifraude.js';
+import { cidadesComLista, temLista, nomesDeRuas, nomesDeBairros, ruaExiste, bairroExiste, dadosDaRua, buscarCep, mesmoNome } from '../enderecos.js';
 
 const CHAVE_DADOS = CHAVES.dados;
 const CHAVE_ENVIOS = CHAVES.envios;
@@ -41,7 +42,10 @@ const campoBairro = () => taxaPorBairro()
       <p class="campo-dica" id="d-bairro">Não achou seu bairro? Fale com o estabelecimento.</p>
       <p class="campo-erro" id="e-bairro"></p>
     </div>`
-  : campo('bairro', 'Bairro', { auto: 'address-level3', max: 60 });
+  : campo('bairro', 'Bairro', { auto: 'address-level3', max: 60, extra: 'list="l-bairros"' });
+
+// lista de sugestões (o navegador filtra enquanto a pessoa digita e mostra tudo ao tocar)
+const opcoesLista = (nomes) => nomes.map((n) => `<option value="${esc(n)}"></option>`).join('');
 
 const mascTel = (v) => {
   const d = digitos(v).slice(0, 11);
@@ -128,15 +132,19 @@ export function paginaFinalizar(main) {
         <fieldset class="bloco" id="bloco-endereco">
           <legend>Endereço de entrega</legend>
           <div class="linha-campos linha-campos--cep">
-            ${campo('cep', 'CEP', { opcional: true, auto: 'postal-code', modo: 'numeric', extra: 'placeholder="00000-000"' })}
-            ${campo('cidade', 'Cidade', { auto: 'address-level2', max: 60 })}
+            ${campo('cep', 'CEP', { opcional: true, auto: 'postal-code', modo: 'numeric', dica: 'Com o CEP, a rua e o bairro se preenchem sozinhos.', extra: 'placeholder="00000-000"' })}
+            ${campo('cidade', 'Cidade', { auto: 'address-level2', max: 60, extra: 'list="l-cidades"' })}
           </div>
-          ${campo('endereco', 'Rua ou avenida', { auto: 'address-line1', max: 100 })}
+          ${campo('endereco', 'Rua ou avenida', { auto: 'address-line1', max: 100, dica: 'Comece a digitar e escolha sua rua na lista.', extra: 'list="l-ruas"' })}
+          <datalist id="l-cidades">${opcoesLista(cidadesComLista())}</datalist>
+          <datalist id="l-ruas"></datalist>
+          <datalist id="l-bairros"></datalist>
           <div class="linha-campos linha-campos--num">
             ${campo('numero', 'Número', { modo: 'text', max: 15, extra: 'placeholder="123 ou s/n"' })}
             ${campo('complemento', 'Complemento', { opcional: true, auto: 'address-line2', max: 60, extra: 'placeholder="Apto, bloco, referência"' })}
           </div>
           ${campoBairro()}
+          <label class="check" id="linha-livre" hidden><input type="checkbox" id="f-livre"> Não achei minha rua ou bairro na lista: vou digitar</label>
         </fieldset>
         <fieldset class="bloco" aria-describedby="e-pagamento">
           <legend>Pagamento <span class="opcional" id="leg-pag">na entrega</span></legend>
@@ -208,7 +216,58 @@ export function paginaFinalizar(main) {
 
   // máscaras
   $('telefone').addEventListener('input', (e) => { e.target.value = mascTel(e.target.value); });
-  $('cep').addEventListener('input', (e) => { e.target.value = mascCep(e.target.value); });
+  $('cep').addEventListener('input', (e) => { e.target.value = mascCep(e.target.value); preencherPeloCep(); });
+
+  // ---------- endereço pronto: cidades com lista de ruas (js/ruas.js) ----------
+  // Com lista, a rua e o bairro precisam ser da lista; "Não achei" libera para digitar (lista desatualizada, rua nova).
+  const comLista = () => temLista($('cidade').value) && !$('livre').checked;
+  function atualizarListas() {
+    const c = $('cidade').value;
+    const tem = temLista(c);
+    form.querySelector('#linha-livre').hidden = !tem;
+    form.querySelector('#l-ruas').innerHTML = tem ? opcoesLista(nomesDeRuas(c)) : '';
+    form.querySelector('#l-bairros').innerHTML = tem ? opcoesLista(nomesDeBairros(c)) : '';
+  }
+  function porBairro(nome) {
+    if (!nome) return;
+    const sel = $('bairro');
+    // taxa por bairro: só marca se a loja usa o mesmo nome; senão a pessoa escolhe na lista dela
+    if (sel.tagName === 'SELECT') {
+      const op = [...sel.options].find((o) => o.value && mesmoNome(o.value, nome));
+      if (op) { sel.value = op.value; atualizarRecebimento(); }
+    } else sel.value = nome;
+  }
+  const revalidar = (...nomes) => nomes.forEach((n) => { if ($(n).value) validar(n); });
+  function preencherPeloCep() {
+    const dica = form.querySelector('#d-cep');
+    const cep = digitos($('cep').value);
+    if (cep.length !== 8) { dica.textContent = 'Com o CEP, a rua e o bairro se preenchem sozinhos.'; return; }
+    const achado = buscarCep(cep);
+    if (!achado) { dica.textContent = 'Não temos este CEP na lista. Preencha o endereço abaixo.'; return; }
+    $('cidade').value = achado.cidade;
+    atualizarListas();
+    if (achado.rua) {
+      $('endereco').value = achado.rua;
+      porBairro(achado.bairro);
+      dica.textContent = 'Endereço preenchido pelo CEP. Confira e mude se precisar.';
+      $('numero').focus();
+    } else dica.textContent = 'CEP geral da cidade: escolha sua rua abaixo.';
+    revalidar('cidade', 'endereco', 'bairro');
+  }
+  $('cidade').addEventListener('input', atualizarListas);
+  $('endereco').addEventListener('input', () => {
+    const c = $('cidade').value;
+    if (!ruaExiste(c, $('endereco').value)) return;
+    const d = dadosDaRua(c, $('endereco').value);
+    const anterior = buscarCep($('cep').value);
+    if (d.cep) $('cep').value = mascCep(d.cep);
+    else if (anterior?.rua && !mesmoNome(anterior.rua, $('endereco').value)) $('cep').value = ''; // CEP era de outra rua
+    // rua em mais de um bairro: limpa o bairro que veio de outra rua, para a pessoa escolher
+    if (!d.bairro && d.bairros.length && !d.bairros.some((b) => mesmoNome(b, $('bairro').value))) { $('bairro').value = ''; atualizarRecebimento(); }
+    porBairro(d.bairro);
+    revalidar('bairro');
+  });
+  $('livre').addEventListener('change', () => revalidar('endereco', 'bairro'));
   $('troco').addEventListener('blur', (e) => {
     const c = lerReais(e.target.value);
     if (c) e.target.value = brl(c);
@@ -253,9 +312,19 @@ export function paginaFinalizar(main) {
     telefone: (v) => (telefoneValido(v) ? '' : 'Digite um telefone com DDD, como (33) 98765-4321.'),
     cep: (v) => (retirando() || [0, 8].includes(digitos(v).length) ? '' : 'O CEP tem 8 números (ou deixe em branco).'),
     cidade: (v) => (retirando() ? '' : v.trim().length < 2 ? 'Digite a cidade.' : cidadeAtendida(v) ? '' : 'Não entregamos nesta cidade pelo site. Fale com o estabelecimento.'),
-    endereco: (v) => (retirando() || v.trim().length >= 3 ? '' : 'Digite a rua ou avenida.'),
+    endereco: (v) => {
+      if (retirando()) return '';
+      if (v.trim().length < 3) return 'Digite a rua ou avenida.';
+      return comLista() && !ruaExiste($('cidade').value, v) ? 'Escolha sua rua na lista. Se ela não aparece, marque “Não achei” abaixo.' : '';
+    },
     numero: (v) => (retirando() || v.trim() ? '' : 'Digite o número ou “s/n”.'),
-    bairro: (v) => (!retirando() && semEntregaNoBairro(v) ? 'Não entregamos neste bairro pelo site. Fale com o estabelecimento.' : retirando() || v.trim().length >= 2 ? '' : (taxaPorBairro() ? 'Escolha o bairro.' : 'Digite o bairro.')),
+    bairro: (v) => {
+      if (retirando()) return '';
+      if (semEntregaNoBairro(v)) return 'Não entregamos neste bairro pelo site. Fale com o estabelecimento.';
+      if (v.trim().length < 2) return taxaPorBairro() ? 'Escolha o bairro.' : 'Digite o bairro.';
+      // com taxa por bairro a lista é a da loja (já é um menu)
+      return !taxaPorBairro() && comLista() && !bairroExiste($('cidade').value, v) ? 'Escolha seu bairro na lista. Se ele não aparece, marque “Não achei” abaixo.' : '';
+    },
     troco: (v) => {
       if (troco.hidden || trocoValor.hidden) return '';
       const c = lerReais(v);
@@ -363,7 +432,7 @@ export function paginaFinalizar(main) {
       if (abaZap) abaZap.location.href = linkPedidoWhatsapp(registrado);
       salvo.gravar(CHAVE_ENVIOS, [Date.now(), ...salvo.ler(CHAVE_ENVIOS, [])].slice(0, 10));
       if ($('lembrar').checked) {
-        salvo.gravar(CHAVE_DADOS, { ...Object.fromEntries(CAMPOS_SALVOS.map((n) => [n, $(n).value])), modo: rec.modo, pagamento: pg.value });
+        salvo.gravar(CHAVE_DADOS, { ...Object.fromEntries(CAMPOS_SALVOS.map((n) => [n, $(n).value])), livre: $('livre').checked, modo: rec.modo, pagamento: pg.value });
       } else {
         salvo.apagar(CHAVE_DADOS);
       }
@@ -436,8 +505,13 @@ export function paginaFinalizar(main) {
     if (dados.modo && modos.includes(dados.modo)) form.querySelector(`input[name="modo"][value="${dados.modo}"]`)?.click();
     // valor vindo do armazenamento só é usado se for uma forma de pagamento que existe
     if (CONFIG.pagamentos.some((pg) => pg.id === dados.pagamento)) form.querySelector(`input[name="pagamento"][value="${CSS.escape(dados.pagamento)}"]`)?.click();
+    $('livre').checked = dados.livre === true;
     $('lembrar').checked = true;
   }
+  // cidade da loja já vem marcada, se tiver lista de ruas
+  const cidadeLoja = String(CONFIG.marca?.local || '').split(',')[0];
+  if (!$('cidade').value && temLista(cidadeLoja)) $('cidade').value = cidadesComLista().find((n) => mesmoNome(n, cidadeLoja));
+  atualizarListas();
 
   atualizarRecebimento();
   return null;
